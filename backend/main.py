@@ -150,6 +150,22 @@ except ImportError:
 if sys.platform == "win32":
     os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
 
+# The other half of that crash class is the read itself: transformers
+# memory-maps CPU checkpoint reads, and the first read through that mapping can
+# fault on Windows (#4142). Serve them with safetensors' pread backend instead.
+# After .env so OMNIVOICE_SAFETENSORS_PREAD=0 is honoured; before transformers
+# binds safe_open. No-op off Windows.
+from omnivoice.utils.safetensors_windows import install as _install_safetensors_pread  # noqa: E402
+
+_install_safetensors_pread()
+
+# Model loads use huggingface_hub's default endpoint, fixed from HF_ENDPOINT at
+# import. With nothing chosen explicitly, make the remembered automatic pick
+# (e.g. the mirror where huggingface.co is blocked, #4503) that default too.
+from services.endpoint_race import apply_process_default as _apply_auto_hf_endpoint  # noqa: E402
+
+_apply_auto_hf_endpoint()
+
 # A mirror in HF_ENDPOINT must never receive the Hugging Face token, here or in
 # engine processes that inherit this environment.
 from services.hf_auth import apply_process_token_policy as _apply_hf_token_policy  # noqa: E402
@@ -313,7 +329,9 @@ class _JsonFormatter(logging.Formatter):
             "msg": record.getMessage(),
         }
         if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)
+            # The redaction filter leaves a scrubbed `exc_text`; reuse it so the
+            # raw exception message is never formatted again.
+            payload["exc"] = record.exc_text or self.formatException(record.exc_info)
         return _json.dumps(payload, ensure_ascii=False)
 
 
@@ -333,6 +351,10 @@ from core.logging_filter import (  # noqa: E402
     install_asyncio_transport_filter,
     install_redaction_filter,
 )
+# Request URLs reach the crash log and the runtime log, and the query string can
+# carry a credential (`?api_key=`, `?pin=`, `?ws_ticket=`). One scrubber owns that
+# policy for every text that leaves the process (see `core/scrub.py`).
+from core.scrub import scrub_text  # noqa: E402
 
 install_redaction_filter()
 install_access_log_filter()
@@ -802,6 +824,7 @@ def _phase_a_build_inner() -> None:
         stories,
         setup,
         gallery,
+        demo_assets as demo_assets_router,
         archetypes,
         describe_voice,
         community,
@@ -813,6 +836,7 @@ def _phase_a_build_inner() -> None:
         speech_platform,
         dictation,
         openai_compat,
+        elevenlabs_compat,  # ElevenLabs-compatible API under /elevenlabs
         tts_stream,
         marketplace,
         personas,
@@ -833,9 +857,9 @@ def _phase_a_build_inner() -> None:
     _router_modules.extend([
         system, profiles, profile_images, exports, generation, voice_convert, sfx, dub_core, dub_generate,
         dub_export, dub_translate, projects, glossary, engines, tools,
-        stories, setup, gallery, archetypes, describe_voice, community,
+        stories, setup, gallery, demo_assets_router, archetypes, describe_voice, community,
         batch, watermark, events, capture, capture_ws, speech_platform, dictation,
-        openai_compat, tts_stream, marketplace, personas, sonitranslate,
+        openai_compat, elevenlabs_compat, tts_stream, marketplace, personas, sonitranslate,
         audiobook, longform_jobs, pronunciation, settings_router,
         media_tools_router, auth_router, _mcp_bindings_router,
         _telephony_twilio_router, _calls_router, _cloud_sync_router,
@@ -886,7 +910,10 @@ def _phase_a_finalize() -> None:
     # Bundled demo assets — read-only, ships with the app, no network.
     _demo_dir = os.path.join(os.path.dirname(__file__), "assets", "samples")
     if os.path.isdir(_demo_dir):
-        app.mount("/demo_audio", SafeMediaFiles(directory=_demo_dir), name="demo_audio")
+        from services.demo_assets import make_demo_mount
+
+        # Dub demo videos are not bundled: served from the on-demand cache.
+        app.mount("/demo_audio", make_demo_mount(_demo_dir), name="demo_audio")
 
     # SPA shell LAST so the "/" StaticFiles mount can't shadow any router.
     from core.spa_inject import (
@@ -1815,7 +1842,7 @@ async def global_exception_handler(request: Request, exc: Exception):
         "LocalProtocolError",
         "ClientDisconnect",
     ) or "Content-Length" in str(exc):
-        logger.info("Client disconnect during %s (%s)", request.url, exc_name)
+        logger.info("Client disconnect during %s (%s)", scrub_text(str(request.url)), exc_name)
         return Response(status_code=499)
     # The backend is on its way out and a request asked for a model load
     # (#1276). #1174 already made this benign for the *background preload*,
@@ -1858,15 +1885,23 @@ async def global_exception_handler(request: Request, exc: Exception):
             },
             headers={"Retry-After": "5", **_cors_headers_for(request)},
         )
+    # The formatted traceback embeds the exception message, and that message can
+    # carry the same credential the URL can — `raise RuntimeError(str(request.url))`
+    # is the obvious shape, and a provider that echoes a key back is another. Scrub
+    # the text once and write only that. `logger.exception` is deliberately not used
+    # below: its `exc_info` re-attaches the raw exception, which would undo the scrub.
+    scrubbed_trace = scrub_text(traceback.format_exc())
     try:
         # Serialize writes so concurrent unhandled exceptions don't interleave frames.
         with _crash_log_lock, open(CRASH_LOG_PATH, "a", encoding="utf-8", errors="backslashreplace") as f:
             f.write(f"\n--- {time.strftime('%Y-%m-%dT%H:%M:%S')} ---\n")
-            f.write(f"Request: {request.url}\n")
-            f.write(traceback.format_exc())
+            f.write(f"Request: {scrub_text(str(request.url))}\n")
+            f.write(scrubbed_trace)
     except Exception:
         logger.exception("Failed to write crash log")
-    logger.exception("Unhandled exception for %s", request.url)
+    logger.error(
+        "Unhandled exception for %s\n%s", scrub_text(str(request.url)), scrubbed_trace
+    )
     # Structured journal entry (dedup + error_class) — feeds /system/errors/
     # recent, the diagnostic bundle, and the bug-report pipeline. record()
     # never raises; a journal failure must not shadow the real error.
@@ -2186,9 +2221,79 @@ from core.csrf import CORS_EXPOSED_HEADERS, allowed_origin_values, ui_port as _u
 
 _allowed = allowed_origin_values()
 
+from starlette.middleware.gzip import GZipMiddleware
+
+
+class _SelectiveGZipMiddleware:
+    """Compress large GET JSON/text responses (e.g. /models, /engines, /history)
+    without touching Range requests, SSE streams, media files, or POST/MCP."""
+
+    _SKIP_PREFIXES = (
+        "/mcp", "/audio", "/voice_audio", "/demo_audio", "/outputs", "/media", "/files", "/ws",
+    )
+    _SKIP_SUBSTRINGS = ("/stream", "/events", "/download", "/audio")
+
+    def __init__(self, app, *, minimum_size: int = 1024, compresslevel: int = 5):
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    @staticmethod
+    def _accepts_gzip(header: bytes) -> bool:
+        """RFC 9110 Accept-Encoding: gzip (or ``*``) with a q-value above zero.
+
+        Starlette's own check is a substring test, so ``gzip;q=0`` would still be
+        answered with gzip."""
+        explicit: float | None = None
+        wildcard: float | None = None
+        for part in header.decode("latin-1").split(","):
+            token, _, params = part.strip().partition(";")
+            token = token.strip().lower()
+            if token not in ("gzip", "x-gzip", "*"):
+                continue
+            q = 1.0
+            for param in params.split(";"):
+                key, _, value = param.partition("=")
+                if key.strip().lower() == "q":
+                    try:
+                        q = float(value.strip())
+                    except ValueError:
+                        q = 0.0
+            if token == "*":
+                wildcard = q
+            else:
+                explicit = q
+        quality = explicit if explicit is not None else wildcard
+        return quality is not None and quality > 0
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("method") != "GET":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path.startswith(self._SKIP_PREFIXES) or any(s in path for s in self._SKIP_SUBSTRINGS):
+            await self.app(scope, receive, send)
+            return
+        for name, value in scope.get("headers") or ():
+            if name == b"range":
+                await self.app(scope, receive, send)
+                return
+            if name == b"accept" and b"text/event-stream" in value.lower():
+                await self.app(scope, receive, send)
+                return
+            if name == b"accept-encoding" and not self._accepts_gzip(value):
+                await self.app(scope, receive, send)
+                return
+        await self._gzip(scope, receive, send)
+
+
 # Registered FIRST → innermost: the startup gate holds every request except
 # the two probe paths until the deferred startup completes (and is a no-op
 # forever after).
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=1024, compresslevel=5)
+# Refuses an oversized audio upload while it arrives, before multipart parsing
+# spools it to the temporary volume (the handlers' own caps act only after).
+from core.upload_limit import UploadSizeLimitMiddleware
+app.add_middleware(UploadSizeLimitMiddleware)
 from core.activity import ActivityMiddleware
 # Innermost: only requests that passed every gate count as use of the backend.
 app.add_middleware(ActivityMiddleware)

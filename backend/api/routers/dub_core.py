@@ -1,4 +1,5 @@
 import os
+import posixpath
 import re
 import errno
 import functools
@@ -12,20 +13,22 @@ from urllib.parse import urlsplit
 import soundfile as sf
 import torch
 from typing import Optional
-from fastapi import Request, Depends
+from fastapi import Request, Depends, Query
 from fastapi import APIRouter, File, Form, UploadFile, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 
-from api.dependencies import require_admin
+from api.dependencies import consumer_generation, require_admin, require_consumer_reads_admin_writes
 from core.db import db_conn
 from core.config import PREVIEW_DIR
 from core.tasks import task_manager
 from core.logging_utils import log_safe
 from core.media_types import AUDIO_EXTS, MEDIA_EXTS, media_extension, media_upload_suffix, unsupported_media_detail
-from core.url_safety import UnsafeURLError, check_public_url, is_manifest_head, is_manifest_file
+from core.url_safety import UnsafeURLError, check_public_url, is_manifest_file, is_manifest_head
 from core.failure import InvalidMediaFileError
 from core import event_bus
-from schemas.requests import CleanupSegmentsRequest, DubIngestUrlRequest, ParseSubtitleTextRequest, TranscriptSyncRequest
+from schemas.requests import (
+    CleanupSegmentsRequest, DubAttachStemsRequest, DubIngestUrlRequest, ParseSubtitleTextRequest, TranscriptSyncRequest,
+)
 from services.srt_parser import CUE_SOURCE_FIELDS, CUE_SOURCE_ID, vouch_cue_source
 from services.dub_language import (
     DUB_SOURCE_LANG_CODES as _DUB_SOURCE_LANG_CODES,
@@ -65,6 +68,11 @@ router = APIRouter()
 logger = logging.getLogger("omnivoice.api")
 
 _MAX_COOKIE_EXPORT_BYTES = 1024 * 1024
+# Preview uploads are copied to disk in bounded chunks: the spooled upload file is
+# already on disk, so the only question is how much of it lands in RAM at once.
+_UPLOAD_COPY_CHUNK = 1024 * 1024
+# Enough to tell a playlist or concat manifest from real media (core/url_safety.py).
+_MANIFEST_HEAD_BYTES = 512
 
 
 def _cookie_transport_allowed(
@@ -170,6 +178,10 @@ def _safe_lang_or_400(lang: str | None) -> str | None:
 # and still cheap to regex — past that we refuse rather than let a stray
 # paste (or a mis-aimed binary) burn CPU in the parser.
 _MAX_SUBTITLE_PASTE_CHARS = 2_000_000
+# A subtitle-only job takes its whole timeline from the cues, and the dub mix
+# is sized from that duration: one cue at "100:00:00,000" would allocate a mix
+# file tens of gigabytes long. 24 hours covers any real subtitle file.
+_MAX_SUBTITLE_TIMELINE_S = 24 * 3600
 
 # The imported cue syntax belongs to the new cue. A prior segment's would
 # restore stale markup on an unchanged export; dropping the new one loses it.
@@ -292,6 +304,80 @@ def dub_parse_subtitle_text(req: ParseSubtitleTextRequest):
         ],
         "skipped_cues": result.skipped_cues,
         "dropped_overlaps": result.dropped_overlaps,
+    }
+
+
+async def _read_subtitle_upload(file: UploadFile):
+    from services.text_upload import decode_text_upload
+    from services.srt_parser import parse_srt
+
+    raw = await file.read(_MAX_SUBTITLE_PASTE_CHARS + 1)
+    if len(raw) > _MAX_SUBTITLE_PASTE_CHARS:
+        raise HTTPException(status_code=413, detail="Subtitle file exceeds 2 MB.")
+    result = parse_srt(decode_text_upload(raw))
+    if not result.segments:
+        raise HTTPException(status_code=400, detail="No valid subtitle cues found.")
+    if max(seg["end"] for seg in result.segments) > _MAX_SUBTITLE_TIMELINE_S:
+        raise HTTPException(
+            status_code=400,
+            detail="A subtitle cue ends after 24 hours. Check the file's timestamps.",
+        )
+    return result
+
+
+@router.post("/dub/validate-srt", dependencies=[Depends(require_admin)])
+async def dub_validate_srt(file: UploadFile = File(...)):
+    """Validate a selected subtitle file without starting or changing a job."""
+    try:
+        result = await _read_subtitle_upload(file)
+        return {"imported": len(result.segments)}
+    finally:
+        await file.close()
+
+
+@router.post("/dub/from-srt", dependencies=[Depends(require_admin)])
+async def dub_from_srt(file: UploadFile = File(...), source_lang: Optional[str] = Form(None)):
+    """Create a speech-only project, with no media preparation or ASR."""
+    source = _source_lang_override(source_lang)
+    if not source:
+        raise HTTPException(status_code=400, detail="Choose the subtitle source language.")
+    try:
+        result = await _read_subtitle_upload(file)
+    finally:
+        await file.close()
+    segments = [{**seg, "id": str(i), "text_original": seg["text"]}
+                for i, seg in enumerate(result.segments)]
+    job_id = str(uuid.uuid4())
+    job = {
+        # Either separator, with POSIX semantics on every OS: os.path.basename
+        # keeps a Windows client path whole on POSIX and splits on ':' on
+        # Windows, and a home path must never be persisted.
+        "filename": posixpath.basename((file.filename or "").replace("\\", "/")) or "subtitles.srt",
+        "duration": max(seg["end"] for seg in segments),
+        "input_type": "audio", "subtitle_only": True,
+        "source_lang": source, "source_lang_override": source,
+        "segments": [], "dubbed_tracks": {},
+    }
+    replace_source_segments(job, segments)
+    # Exports, the per-segment speech cache and history deletion all expect a
+    # job directory; a subtitle-only job has no media to create it.
+    job_dir = _safe_job_dir(job_id)
+    if not job_dir:
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    os.makedirs(job_dir, exist_ok=True)
+    try:
+        with dub_pipeline._dub_jobs_lock:
+            _save_job(job_id, job, strict=True)
+            _dub_jobs[job_id] = job
+    except BaseException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+    return {
+        "job_id": job_id, "filename": job["filename"],
+        "duration": job["duration"], "source_lang": source,
+        "segments": segments,
+        "stats": {"imported": len(segments), "skipped_malformed": result.skipped_cues,
+                  "dropped_overlap": result.dropped_overlaps, "clamped_to_duration": 0},
     }
 
 
@@ -614,7 +700,9 @@ def dub_sync_transcript(job_id: str, req: TranscriptSyncRequest):
     return {"segments": len(rows)}
 
 
-@router.post("/dub/abort/{job_id}")
+@router.post("/dub/abort/{job_id}", dependencies=[Depends(require_consumer_reads_admin_writes)])
+# Paired phones cancel the dub jobs they start (mobile/contract/SPEC.md), like batch cancel.
+@consumer_generation
 def dub_abort(job_id: str):
     """Cancel in-flight upload/transcribe subprocesses for a job."""
     with _active_procs_lock:
@@ -651,9 +739,18 @@ def dub_abort(job_id: str):
 
 
 @router.get("/dub/history")
-def list_dub_history():
+def list_dub_history(full: bool = Query(False, description="Include each row's full `job_data` blob (large).")):
+    """Recent dub rows. The list omits ``job_data`` (every segment and path of
+    each job, often megabytes) unless ``?full=1``; nothing in the apps reads it
+    from here — a single job loads through its own routes."""
     with db_conn() as conn:
-        rows = conn.execute("SELECT * FROM dub_history ORDER BY created_at DESC LIMIT 30").fetchall()
+        if full:
+            rows = conn.execute("SELECT * FROM dub_history ORDER BY created_at DESC LIMIT 30").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, filename, duration, segments_count, language, language_code, tracks,"
+                " content_hash, created_at FROM dub_history ORDER BY created_at DESC LIMIT 30"
+            ).fetchall()
     return [dict(r) for r in rows]
 
 @router.delete("/dub/history", dependencies=[Depends(require_admin)])
@@ -721,14 +818,20 @@ async def preview_upload(video: UploadFile = File(...)):
     safe_name = f"{uuid.uuid4().hex[:12]}"
     vid_path = os.path.join(PREVIEW_DIR, f"{safe_name}{ext}")
     wav_path = os.path.join(PREVIEW_DIR, f"{safe_name}.wav")
-    payload = await video.read()
-    if is_manifest_head(payload[:512]):
-        # A playlist/manifest named like a video: ffmpeg would follow its URLs.
-        raise InvalidMediaFileError()
 
     def _write_and_extract() -> bool:
-        with open(vid_path, "wb") as f:
-            f.write(payload)
+        # Check the head before anything is written: a playlist named like a video
+        # must be refused without creating a destination file at all.
+        video.file.seek(0)
+        if is_manifest_head(video.file.read(_MANIFEST_HEAD_BYTES)):
+            # A playlist/manifest named like a video: ffmpeg would follow its URLs.
+            raise InvalidMediaFileError()
+        # Stream the spooled upload onto disk. `await video.read()` kept the whole
+        # body in RAM, so one long preview could get the backend OOM-killed; a
+        # size cap would break legitimate long videos, so copy in chunks instead.
+        video.file.seek(0)
+        with open(vid_path, "wb") as out:
+            shutil.copyfileobj(video.file, out, _UPLOAD_COPY_CHUNK)
         if ext in {".wav", ".mp3", ".m4a", ".aac"}:
             return False
         try:
@@ -842,8 +945,13 @@ async def dub_upload(
     job_id: Optional[str] = Form(None),
     input_type: str = Form("video"),
     source_lang: Optional[str] = Form(None),
+    separate_background: bool = Form(True),
+    external_stems: bool = Form(False),
 ):
     """Accept a media upload, write to disk, queue background prep task.
+
+    ``external_stems`` keeps the full-quality audio extract for an external
+    separator and skips Demucs. Attach the result before transcribing.
 
     `input_type` is "video" (default) or "audio". Audio-only jobs (#119) skip
     scene detection, thumbnailing, and the final video mux — the transcribe →
@@ -974,6 +1082,8 @@ async def dub_upload(
             "path": video_path,
             "input_type": input_type,
             "source_lang": source_lang_override,
+            "separate_background": separate_background,
+            "external_stems": external_stems,
         },
         filename,
     )
@@ -981,6 +1091,18 @@ async def dub_upload(
         status_code=202,
         content={"job_id": job_id, "task_id": task_id, "filename": filename},
     )
+
+
+@router.post("/dub/stems/{job_id}", dependencies=[Depends(require_admin)])
+async def dub_attach_stems(job_id: str, req: DubAttachStemsRequest):
+    """Register externally separated WAVs with a prepared dubbing job."""
+    try:
+        has_bg = await asyncio.to_thread(dub_pipeline.attach_external_stems, job_id, req.vocals, req.no_vocals)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Dub job not found") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"job_id": job_id, "has_bg": has_bg}
 
 
 @router.post("/dub/ingest-url")
@@ -2794,6 +2916,13 @@ async def dub_transcribe(job_id: str, num_speakers: Optional[int] = None):
     job = _get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    # A job with no source audio (e.g. a subtitle-only job from /dub/from-srt)
+    # has nothing to transcribe: refuse it plainly, as the SSE route does,
+    # instead of handing None to the ASR backend (a 500),
+    # and before any optional model preload.
+    _audio = [job.get("vocals_path"), job.get("audio_path")]
+    if not any(p and os.path.exists(p) for p in _audio):
+        raise HTTPException(status_code=409, detail="No audio available for transcription.")
     # Subtitles imported or a dub published while this pass runs win over its
     # result.
     start_rev = segments_revision(job)

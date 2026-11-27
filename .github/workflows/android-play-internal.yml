@@ -51,7 +51,7 @@ jobs:
             test -n "${!name}" || { echo "Missing $name; see docs/mobile.md → Play internal testing"; exit 1; }
           done
 
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "21"
@@ -69,6 +69,11 @@ jobs:
         with:
           path: mobile/native/android/build
           key: android-native-${{ hashFiles('mobile/native/pins.json', 'mobile/native/android/**', '!mobile/native/android/build/**', 'mobile/native/mp3/**', 'mobile/ios/VoiceStudioKit/Sources/VSNative/Lame/**', 'mobile/ios/VoiceStudioKit/Sources/VSNative/Mp3Encoder.c', 'mobile/ios/VoiceStudioKit/Sources/VSNative/include/Mp3Encoder.h') }}
+
+      # Maven Central rate-limits (HTTP 429) shared runner IPs; download every
+      # dependency with backoff before the signed build.
+      - name: Resolve dependencies (retry on rate limits)
+        run: bash "$GITHUB_WORKSPACE/mobile/android/scripts/resolve-dependencies.sh"
 
       - name: Write upload keystore
         env:

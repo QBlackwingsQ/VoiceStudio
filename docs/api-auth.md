@@ -128,6 +128,7 @@ compatibility accepts:
 | Where | How |
 |---|---|
 | Header | `Authorization: Bearer <key>` — **preferred** for scripts and SDKs |
+| Header (ElevenLabs routes) | `xi-api-key: <key>` — accepted only on `/elevenlabs` routes, for [ElevenLabs SDKs](elevenlabs-api.md) |
 | Legacy cookie | `ov_key=<key>` — accepted only for compatibility and migrated by the first-party UI; the backend no longer creates it |
 | Legacy query param | `?api_key=<key>` — compatibility only. **A key in a URL leaks into proxy/access logs and browser history** |
 
@@ -323,7 +324,7 @@ Editing, deleting and importing stored content (voice/profile, project,
 glossary, persona, watermark settings, marketplace, batch-job delete) also uses
 this admin gate. Their read-only metadata and saved audio remain available to
 authenticated consumers, including PIN-paired phones, and so do the routes that
-only run a generation (translate, dub, batch submit/cancel/retry, voice convert,
+only run a generation (translate, dub, dub abort, batch submit/cancel/retry, voice convert,
 capture, describe voice, audiobook render, clone creation), marked with
 `@consumer_generation`. The OpenAI-compatible
 `/v1` API retains its consumption gate. A pending designed-voice preview can
