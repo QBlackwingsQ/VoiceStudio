@@ -186,7 +186,7 @@ verdict for every engine (uses the GPU, runs on the CPU and why, or CPU by
 design). Manually installed HIP sidecars are recognized in Windows virtual
 environments too. If HIP cannot enumerate a GPU, diagnostics point to AMD's
 supported GPU, driver and wheel combination; an SDK directory on PATH alone
-does not prove a working PyTorch runtime. **Settings → About → Run self-check** names the card instead of just
+does not prove a working PyTorch runtime. **Settings → Diagnostics → Run self-check** names the card instead of just
 saying "no GPU acceleration detected".
 
 ## Building from source
@@ -202,7 +202,9 @@ choose a shorter temporary directory before starting a source build.
 Prerequisites:
 
 - **Git for Windows** — `winget install --id Git.Git -e`.
-- **Bun** — `powershell -c "irm bun.sh/install.ps1 | iex"`.
+- **Bun** — `powershell -c "irm bun.sh/install.ps1 | iex"`. Bun installed with
+  `npm install -g bun` works too; the dev and renderer scripts find its real
+  executable behind the npm shim. Open a new terminal and check `bun --version`.
 - **uv** — `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"` (it
   provides the managed Python 3.11 the backend uses).
 - **Node.js 22.12.0 or newer** (a current LTS release is recommended). Source

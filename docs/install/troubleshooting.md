@@ -22,10 +22,11 @@ naming the code and the calling file.
 
 Before digging through the entries below, let the app diagnose itself:
 
-- **In the app:** **Settings → About → "Run self-check"** verifies your
-  compute device (CUDA/MPS/CPU), ffmpeg, HuggingFace token, disk space,
-  data-directory permissions, RAM, installed TTS engines, and hub
-  reachability — each with a hint when something's off.
+- **In the app:** Open **Settings → Diagnostics** to check your compute device,
+  ffmpeg, Hugging Face token, disk space, data-directory permissions, RAM, and
+  installed TTS engines. System information opens automatically. Choose **Copy
+  diagnostics** to copy the displayed report, or **Run self-check** to also test
+  hub reachability.
 - **Headless / terminal:**
 
   ```bash
@@ -37,7 +38,7 @@ Before digging through the entries below, let the app diagnose itself:
   `--deep` catches "installed but broken" engines. On a fresh install it may
   cold-load the model (minutes, plus a large download).
 
-- **Filing an issue?** **Settings → About → "Save diagnostic bundle"**
+- **Filing an issue?** **Settings → Diagnostics → "Save diagnostic bundle"**
   produces a zip (self-check report, recent classified errors, scrubbed log
   tails) you can drag straight onto the GitHub issue. Home paths and
   anything token-shaped are redacted before they leave your machine.
@@ -131,7 +132,7 @@ This source checkout's `.venv` is missing or incomplete. Run `bun run setup:api`
 
 ### `BROKEN_VENV`
 
-The managed Python environment is damaged and automatic repair did not fix it. Use **Clean & Retry** under **More fixes** on the setup screen.
+The managed Python environment is damaged and the automatic repair this launch ran did not fix it. The engine log (and the log under **More fixes**) has a line `The Python environment in <folder> is not usable: <reason>` naming what failed: a missing or unreadable interpreter, an unfinished earlier install, a build for another version, or the import that failed. Press **Retry** to run the repair again; if it keeps failing, use **Clean & Retry** under **More fixes**. Cancelling setup is not a failure: the screen offers **Resume** and VoiceStudio does not restart the download by itself.
 
 ### `NATIVE_ACCESS_VIOLATION`
 
@@ -789,7 +790,7 @@ GPU-only engines still require supported hardware.
 ## 12b. My AMD Radeon GPU is not used (CPU is busy, GPU is idle)
 
 **Symptom:** generation or transcription is slow, Task Manager shows the CPU
-busy and the Radeon idle, and **Settings → About → Run self-check** says the
+busy and the Radeon idle, and **Settings → Diagnostics → Run self-check** says the
 compute device is `cpu`.
 
 **Cause:** the default install has the NVIDIA CUDA build of PyTorch (or the
@@ -1790,7 +1791,7 @@ reconnecting automatically; the workspace stays usable.
   ran out of time is treated as inconclusive instead of sending an intact
   runtime back to the setup screen. The first start after an install is the
   slowest because antivirus scans every new file; later starts are much faster.
-- **Installed app, Python environment deleted** (antivirus, disk cleanup, interrupted update): VoiceStudio rebuilds it by itself on the next launch with the normal setup progress screen, once per launch. If that repair fails the setup screen says so; check the engine log and press Retry. Your voices and projects are never touched.
+- **Installed app, Python environment deleted** (antivirus, disk cleanup, interrupted update): VoiceStudio rebuilds it by itself on the next launch with the normal setup progress screen, once per launch, and logs why the old environment could not be used. If you press Cancel on that screen, it stops and offers **Resume** instead of starting again by itself. If that repair fails the setup screen says so; check the engine log and press Retry. Your voices and projects are never touched.
 - **`The Python environment in <folder> is missing`** or **`… is incomplete:
   <reason>`** (running from a source checkout, e.g. `bun run dev`; an installed app never shows this message and repairs its own runtime from the setup screen) — run `bun run setup:api` in the
   repository, let it finish, then press **Retry** (the message names the folder to open the terminal in; it is never taken from the terminal's working directory, so running from `C:\Windows\System32` does not matter). A folder without `pyproject.toml` is not a source checkout: install from the release installer instead. *Missing* means no `.venv` exists yet.
